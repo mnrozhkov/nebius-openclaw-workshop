@@ -2,6 +2,8 @@
 set -euo pipefail
 source "$(cd "$(dirname "$0")" && pwd)/lib.sh"
 
+step_header 1 "Check prerequisites and resolve Nebius project/subnet"
+
 # ──────────────────────────────────────────────
 # Auto-install helpers
 # ──────────────────────────────────────────────
@@ -46,7 +48,6 @@ install_jq() {
     elif command -v yum >/dev/null 2>&1; then
       sudo yum install -y jq
     else
-      # fallback: download binary directly
       JQ_URL="https://github.com/jqlang/jq/releases/latest/download/jq-linux-amd64"
       curl -fsSL "$JQ_URL" -o /usr/local/bin/jq
       chmod +x /usr/local/bin/jq
@@ -69,88 +70,56 @@ install_curl() {
   echo "  ✓ curl installed: $(curl --version | head -1)"
 }
 
-configure_aws_for_nebius() {
-  echo ""
-  echo "── Configuring AWS CLI for Nebius S3-compatible storage ──"
-
-  # Load .env to get credentials
-  load_env
-
-  local key_id="${NEBIUS_AWS_ACCESS_KEY_ID:-}"
-  local secret="${NEBIUS_AWS_SECRET_ACCESS_KEY:-}"
-
-  if [[ -z "$key_id" || "$key_id" == "your_aws_access_key_id" ]]; then
-    echo "  ⚠  NEBIUS_AWS_ACCESS_KEY_ID not set in .env"
-    echo "     Get your key from: https://console.nebius.com → IAM → Service Accounts → Access Keys"
-    echo "     Then set it in .env and re-run this script."
-  else
-    aws configure set aws_access_key_id "$key_id"
-    aws configure set aws_secret_access_key "$secret"
-    aws configure set region eu-north1
-    aws configure set output json
-    # Set the Nebius S3 endpoint as a named profile default
-    aws configure set default.s3.endpoint_url https://storage.eu-north1.nebius.cloud
-    echo "  ✓ AWS CLI configured for Nebius (region: eu-north1)"
-    echo "  ✓ S3 endpoint: https://storage.eu-north1.nebius.cloud"
-    echo "  ℹ  Note: always pass --endpoint-url https://storage.eu-north1.nebius.cloud"
-    echo "           OR use: aws --profile nebius s3 ls"
-  fi
+configure_aws_region() {
+  # Region/output only. Real S3 credentials are created in step 2 via
+  # `nebius iam access-key create`, then `aws configure set` is invoked there.
+  aws configure set region "${NEBIUS_REGION:-eu-north1}"
+  aws configure set output json
 }
 
 # ──────────────────────────────────────────────
-# Check + auto-install each dependency
+# Load env early so NEBIUS_REGION is available for `aws configure set region`.
+# .env must exist by now (playbook step 1 copies it from .env.example).
+# ──────────────────────────────────────────────
+load_env
+
+# ──────────────────────────────────────────────
+# Tools
 # ──────────────────────────────────────────────
 
-echo "── Checking prerequisites ─────────────────────────────"
+echo ""
+echo "── Checking required CLIs ─────────────────────────────"
 
-# nebius CLI — cannot auto-install, must be done manually
 if ! command -v nebius >/dev/null 2>&1; then
   echo "  ✗ nebius CLI not found."
   echo "    Install from: https://docs.nebius.com/cli"
-  echo "    Then run: nebius auth login"
+  echo "    Then run: nebius profile create"
   exit 1
-else
-  echo "  ✓ nebius: $(nebius version)"
 fi
+echo "  ✓ nebius: $(nebius version)"
 
-# aws CLI
 if ! command -v aws >/dev/null 2>&1; then
   echo "  ✗ aws not found — auto-installing..."
   install_aws
-  configure_aws_for_nebius
-else
-  echo "  ✓ aws: $(aws --version 2>&1)"
-  # Still check if it's configured for Nebius
-  CURRENT_ENDPOINT="$(aws configure get default.s3.endpoint_url 2>/dev/null || true)"
-  if [[ "$CURRENT_ENDPOINT" != *"nebius"* ]]; then
-    echo "  ⚠  AWS CLI not yet configured for Nebius — configuring now..."
-    configure_aws_for_nebius
-  else
-    echo "  ✓ AWS CLI already pointed at Nebius S3"
-  fi
 fi
+echo "  ✓ aws: $(aws --version 2>&1)"
+configure_aws_region
 
-# jq
 if ! command -v jq >/dev/null 2>&1; then
   echo "  ✗ jq not found — auto-installing..."
   install_jq
-else
-  echo "  ✓ jq: $(jq --version)"
 fi
+echo "  ✓ jq: $(jq --version)"
 
-# curl
 if ! command -v curl >/dev/null 2>&1; then
   echo "  ✗ curl not found — auto-installing..."
   install_curl
-else
-  echo "  ✓ curl: $(curl --version | head -1)"
 fi
+echo "  ✓ curl: $(curl --version | head -1)"
 
 # ──────────────────────────────────────────────
-# Nebius project + subnet resolution
+# Nebius project + subnet resolution (auto-saved to .env)
 # ──────────────────────────────────────────────
-
-load_env
 
 echo ""
 echo "── Resolving Nebius project ───────────────────────────"
@@ -164,12 +133,28 @@ fi
 
 PROJECT_ID="$(resolve_project_id)"
 echo "  ✓ project_id: $PROJECT_ID"
+save_env PROJECT_ID "$PROJECT_ID"
+
+# Warn loudly when the Nebius CLI default profile points at a different
+# project than .env. Manual `nebius ai ...` commands run in the user's shell
+# would silently use the CLI default and target the wrong project.
+CLI_PARENT_ID="$(nebius config get parent-id 2>/dev/null || true)"
+if [[ -n "$CLI_PARENT_ID" && "$CLI_PARENT_ID" != "$PROJECT_ID" ]]; then
+  echo ""
+  echo "  ⚠  Project mismatch:"
+  echo "       .env PROJECT_ID                   = $PROJECT_ID"
+  echo "       Nebius CLI default parent-id      = $CLI_PARENT_ID"
+  echo "     Scripts use .env (so they're fine), but ad-hoc 'nebius ...' commands"
+  echo "     in your terminal will target the CLI default. Align them with:"
+  echo "       nebius config set parent-id $PROJECT_ID"
+fi
 
 echo ""
 echo "── Resolving subnet ───────────────────────────────────"
 SUBNET_ID="$(resolve_subnet_id)"
 echo "  ✓ subnet_id: $SUBNET_ID"
-echo "  ℹ  Tip: set SUBNET_ID=$SUBNET_ID in .env to pin it"
+save_env SUBNET_ID "$SUBNET_ID"
 
 echo ""
 echo "── All prereqs satisfied ✓ ────────────────────────────"
+echo "Next: bash scripts/2_bootstrap_storage.sh"

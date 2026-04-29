@@ -1,21 +1,44 @@
 #!/usr/bin/env python3
+"""Triage support tickets through OpenClaw and escalate failures to Telegram.
+
+Reads tickets from a CSV (default ./support_tickets.csv), asks the OpenClaw
+serverless gateway via HTTP, and writes results locally.
+
+Required environment variables:
+    OPENCLAW_PUBLIC_ENDPOINT  e.g. abc123.eu-north1.lb.nebius.cloud:18789
+    OPENCLAW_GATEWAY_TOKEN    bearer token for the OpenClaw gateway
+    TELEGRAM_BOT_TOKEN        Telegram bot token (optional; escalations skipped if empty)
+    TELEGRAM_CHAT_ID          Telegram chat ID for alerts
+
+Optional:
+    TRIAGE_TICKETS_CSV        path to support_tickets.csv (default: ./support_tickets.csv)
+    TRIAGE_RESULTS_DIR        directory for output files (default: cwd)
+    TRIAGE_TIMEOUT_SEC        per-request HTTP timeout (default: 30)
+    OPENCLAW_MODEL_ID         model name to send in chat completions (default: openclaw)
+"""
+from __future__ import annotations
+
 import csv
 import json
 import os
 import re
-import subprocess
+import sys
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import urlopen
+from urllib.request import Request, urlopen
 
-WORKDIR = Path(os.environ.get("WORKSHOP_DIR", str(Path.home() / "workshop-openclaw")))
-OPENCLAW_BIN = os.environ.get("OPENCLAW_BIN", "/home/user/.npm-global/bin/openclaw")
-OPENCLAW_MODEL = os.environ.get("OPENCLAW_MODEL", "nebius/qwen-support")
-SESSION_FILE = Path(os.environ.get("OPENCLAW_SESSION_FILE", str(Path.home() / ".openclaw/agents/main/sessions/sessions.json")))
-TIMEOUT_SEC = int(os.environ.get("TRIAGE_TIMEOUT_SEC", "20"))
+OPENCLAW_PUBLIC_ENDPOINT = os.environ.get("OPENCLAW_PUBLIC_ENDPOINT", "").strip()
+OPENCLAW_GATEWAY_TOKEN = os.environ.get("OPENCLAW_GATEWAY_TOKEN", "").strip()
+OPENCLAW_MODEL_ID = os.environ.get("OPENCLAW_MODEL_ID", "openclaw").strip() or "openclaw"
+TIMEOUT_SEC = int(os.environ.get("TRIAGE_TIMEOUT_SEC", "30"))
 
-TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
+
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_TICKETS_CSV = Path(os.environ.get("TRIAGE_TICKETS_CSV", str(ROOT_DIR / "support_tickets.csv")))
+RESULTS_DIR = Path(os.environ.get("TRIAGE_RESULTS_DIR", str(Path.cwd())))
 
 
 def should_escalate(text: str) -> bool:
@@ -25,6 +48,7 @@ def should_escalate(text: str) -> bool:
     fail = ["error:", "timeout", "context overflow", "provider rejected", "llm request failed"]
     if any(x in t for x in fail):
         return True
+    # Repetitive "assistant:" loops indicate the model is degenerating.
     if re.search(r"(assistant\s*){6,}", t):
         return True
     return False
@@ -39,86 +63,63 @@ def send_telegram(text: str) -> bool:
         with urlopen(url, data=body, timeout=15) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
             return bool(payload.get("ok"))
-    except Exception:
+    except (HTTPError, URLError, json.JSONDecodeError, OSError):
         return False
 
 
 def ask(prompt: str) -> str:
-    SESSION_FILE.unlink(missing_ok=True)
-    commands = [
-        [
-            OPENCLAW_BIN,
-            "agent",
-            "--local",
-            "--json",
-            "--to",
-            "+10000000000",
-            "--message",
-            prompt,
-        ],
-        # Legacy fallback for older workshop images.
-        [
-            OPENCLAW_BIN,
-            "infer",
-            "model",
-            "run",
-            "--local",
-            "--json",
-            "--model",
-            OPENCLAW_MODEL,
-            "--prompt",
-            prompt,
-        ],
-    ]
-    env = {**os.environ, "CI": "true", "NO_COLOR": "1", "TERM": "dumb"}
-    last_error = "ERROR: openclaw command failed"
+    """POST a single user turn to OpenClaw's OpenAI-compatible chat endpoint."""
+    if not OPENCLAW_PUBLIC_ENDPOINT:
+        return "ERROR: OPENCLAW_PUBLIC_ENDPOINT is not set"
+    if not OPENCLAW_GATEWAY_TOKEN:
+        return "ERROR: OPENCLAW_GATEWAY_TOKEN is not set"
 
-    for cmd in commands:
-        try:
-            p = subprocess.run(
-                cmd,
-                cwd=WORKDIR,
-                capture_output=True,
-                text=True,
-                timeout=TIMEOUT_SEC,
-                stdin=subprocess.DEVNULL,
-                env=env,
-            )
-        except subprocess.TimeoutExpired:
-            return "ERROR: timeout"
+    url = f"http://{OPENCLAW_PUBLIC_ENDPOINT}/v1/chat/completions"
+    payload = json.dumps(
+        {
+            "model": OPENCLAW_MODEL_ID,
+            "messages": [{"role": "user", "content": prompt}],
+        }
+    ).encode("utf-8")
+    req = Request(
+        url,
+        data=payload,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {OPENCLAW_GATEWAY_TOKEN}",
+        },
+    )
+    try:
+        with urlopen(req, timeout=TIMEOUT_SEC) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except HTTPError as e:
+        return f"ERROR: HTTP {e.code} {e.reason}"
+    except URLError as e:
+        return f"ERROR: {e.reason}"
+    except (TimeoutError, OSError) as e:
+        return f"ERROR: {e}"
+    except json.JSONDecodeError as e:
+        return f"ERROR: invalid JSON from OpenClaw: {e}"
 
-        if p.returncode == 0:
-            try:
-                j = json.loads(p.stdout)
-                text = ((j.get("payloads") or [{}])[0].get("text") or "").strip()
-                if text:
-                    return text
-                return ((j.get("outputs") or [{}])[0].get("text") or "").strip()
-            except Exception:
-                return p.stdout.strip()
-
-        err = (p.stderr or p.stdout).strip()
-        last_error = f"ERROR: {err}"
-        lowered = err.lower()
-        if (
-            "unknown command" in lowered
-            or "unknown option" in lowered
-            or "unexpected argument" in lowered
-            or "missing required argument" in lowered
-            or "usage:" in lowered
-        ):
-            continue
-        return last_error
-
-    return last_error
+    try:
+        content = data["choices"][0]["message"]["content"]
+    except (KeyError, IndexError, TypeError):
+        return f"ERROR: unexpected response shape: {json.dumps(data)[:300]}"
+    return (content or "").strip()
 
 
 def main() -> int:
-    tickets_file = WORKDIR / "support_tickets.csv"
-    out_json = WORKDIR / "triage_results_telegram.json"
-    out_csv = WORKDIR / "triage_results_telegram.csv"
+    tickets_file = DEFAULT_TICKETS_CSV
+    if not tickets_file.exists():
+        print(f"ERROR: tickets CSV not found: {tickets_file}", file=sys.stderr)
+        return 1
 
-    results = []
+    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
+    out_json = RESULTS_DIR / "triage_results.json"
+    out_csv = RESULTS_DIR / "triage_results.csv"
+
+    results: list[dict[str, object]] = []
     with tickets_file.open() as f:
         for row in csv.DictReader(f):
             answer = ask(row["question"])
@@ -146,9 +147,14 @@ def main() -> int:
     answered = sum(1 for r in results if r["action"] == "answered")
     escalated = sum(1 for r in results if r["action"] == "escalated")
 
-    out_json.write_text(json.dumps({"answered": answered, "escalated": escalated, "results": results}, indent=2))
+    out_json.write_text(
+        json.dumps({"answered": answered, "escalated": escalated, "results": results}, indent=2)
+    )
     with out_csv.open("w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=["ticket_id", "customer_name", "question", "model_answer", "action", "telegram_sent"])
+        writer = csv.DictWriter(
+            f,
+            fieldnames=["ticket_id", "customer_name", "question", "model_answer", "action", "telegram_sent"],
+        )
         writer.writeheader()
         writer.writerows(results)
 

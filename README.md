@@ -1,149 +1,121 @@
 # Workshop: Fine-Tune, Serve, and Triage with OpenClaw
 
-In this workshop, participants will build a complete support-triage flow:
+Build a complete support-triage pipeline on Nebius Serverless AI:
 
-- Fine-tune `Qwen2.5-0.5B` on FAQ data
-- Deploy a Nebius endpoint with LoRA
-- Run OpenClaw on a CPU VM
-- Auto-answer tickets and escalate failures to Telegram
+1. Fine-tune `Qwen2.5-0.5B` on a small FAQ dataset using Axolotl on a GPU job.
+2. Serve the LoRA-adapted model with vLLM as a public GPU endpoint.
+3. Deploy [OpenClaw](https://github.com/openclaw/openclaw) as a serverless CPU endpoint that routes through the model.
+4. Triage tickets from `support_tickets.csv` and escalate failures to Telegram.
 
-## Workshop Runbook 
+## Architecture
 
-### 1) Clone and prepare env
+```mermaid
+flowchart LR
+  subgraph nebiusCloud ["Nebius Cloud"]
+    S3["Object Storage (training data)"]
+    Job["GPU Job (Axolotl fine-tune)"]
+    LLM["GPU Endpoint (vLLM + LoRA)"]
+    OC["CPU Endpoint (OpenClaw gateway)"]
+  end
+  User["Your machine"]
+  TG["Telegram"]
+  User -->|"upload data"| S3
+  S3 -->|"mount"| Job
+  Job -->|"LoRA weights"| S3
+  S3 -->|"mount"| LLM
+  OC -->|"routes to"| LLM
+  User -->|"triage script"| OC
+  OC -->|"escalates"| TG
+```
 
-Set up the local workshop folder and create your editable `.env` file.
+## Two ways to run this
+
+**Learn the CLI (recommended for first-timers).**
+Follow [LIVE_DEMO_PLAYBOOK.md](LIVE_DEMO_PLAYBOOK.md) step by step. It runs `nebius ai job create`, `nebius ai endpoint create`, `aws s3 cp`, and `curl` directly so you understand how Nebius Serverless AI works. Each step has a "What is this?" callout, the raw commands to run, what to copy into `.env`, and how to customize.
+
+**Quick path with scripts.**
+The numbered scripts in [`scripts/`](scripts/) do the same thing as the playbook steps and auto-persist outputs (job IDs, endpoint URLs, tokens) into `.env` so the next script picks them up. Run them one by one — each prints what it did and what to do next:
 
 ```bash
 git clone https://github.com/MarouaneKhoukh/nebius-openclaw-workshop.git
 cd nebius-openclaw-workshop
 cp .env.example .env
+# Open .env and fill PROJECT_ID, TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+
+bash scripts/1_check_prereqs.sh        # check CLIs, resolve project + subnet
+bash scripts/2_bootstrap_storage.sh    # create bucket and upload training data
+bash scripts/3_submit_finetune.sh      # submit fine-tuning job
+bash scripts/4_watch_finetune.sh       # wait for training to finish (long-running)
+bash scripts/5_create_endpoint.sh      # create vLLM serving endpoint
+bash scripts/6_test_endpoint.sh        # wait until RUNNING + sample inference
+bash scripts/7_deploy_openclaw.sh      # deploy OpenClaw serverless gateway
+bash scripts/8_run_triage.sh           # triage tickets, escalate to Telegram
 ```
 
-## Telegram Setup 
+You can also re-run any single script to redo one step (e.g. `bash scripts/5_create_endpoint.sh` after editing `ENDPOINT_PRESET` in `.env`). Each script reads `.env` and writes its outputs back, so steps stay consistent.
 
-1. Create a bot with BotFather:
-   - Open Telegram and search `@BotFather`
-   - Send `/newbot`
-   - Copy the bot token (format looks like `123456789:AA...`)
-
-2. Start chat with your bot:
-   - Open your bot chat (for example `https://t.me/<your_bot_username>`)
-   - Press **Start**
-   - Send one message, e.g. `hello`
-
-3. Get your chat id:
+By default, the create scripts (steps `3`, `5`, `7`) **reuse** an existing resource with the same `<RESOURCE>_ID`/name to make re-runs fast. If the previous resource failed, was cancelled, or you changed the script (e.g. added flags) and want a fresh attempt, pass `--force` (or `FORCE=1`):
 
 ```bash
-curl -s "https://api.telegram.org/bot<BOT_TOKEN>/deleteWebhook?drop_pending_updates=true"
-curl -s "https://api.telegram.org/bot<BOT_TOKEN>/getUpdates"
+bash scripts/3_submit_finetune.sh --force   # delete the existing job and submit a new one
+bash scripts/5_create_endpoint.sh --force   # delete the existing endpoint and create a new one
+bash scripts/7_deploy_openclaw.sh --force   # delete the existing OpenClaw gateway and redeploy
 ```
 
-From the JSON output, copy:
+## Prerequisites
 
-```json
-"chat":{"id":123456789,...}
-```
+- A Nebius project with quota for one L40S GPU.
+- The [Nebius CLI](https://docs.nebius.com/cli) (`nebius auth login`, `nebius profile create`).
+- AWS CLI v2 (`scripts/1_check_prereqs.sh` will auto-install `aws`/`jq`/`curl` if missing).
+- A Telegram bot + chat id for escalations (see Step 2 of the playbook).
 
-4. Put both in `.env`:
-
-```env
-TELEGRAM_BOT_TOKEN=<BOT_TOKEN>
-TELEGRAM_CHAT_ID=<CHAT_ID>
-```
-
-5. Optional test:
+## New terminal? Load `.env` first
 
 ```bash
-curl -s "https://api.telegram.org/bot<BOT_TOKEN>/sendMessage" \
-  -d "chat_id=<CHAT_ID>" \
-  -d "text=Workshop Telegram test"
+source scripts/activate.sh
 ```
 
-### 2) Preflight checks
+The numbered scripts already load `.env` themselves — you only need this for ad-hoc `nebius`/`aws`/`curl` commands typed in a fresh terminal.
 
-Verify CLI tools, Nebius authentication, project id, and subnet are available.
+## Cleanup
 
 ```bash
-./scripts/00_check_prereqs.sh
+bash scripts/cleanup.sh
 ```
 
-### 3) Upload config + data to object storage
+Or delete resources manually using the Cleanup section of the playbook.
 
-Create/configure object storage access and upload training files to the bucket.
+## Layout
 
-```bash
-./scripts/10_bootstrap_storage.sh
+```text
+.
+├── LIVE_DEMO_PLAYBOOK.md      # full step-by-step walkthrough
+├── README.md                  # this file
+├── .env.example               # config template
+├── config.yaml                # Axolotl training config
+├── faq_train.jsonl            # training data
+├── support_tickets.csv        # tickets fed into the triage runner
+└── scripts/
+    ├── lib.sh                 # shared helpers (load_env, save_env, wait_endpoint_running, ...)
+    ├── activate.sh            # source in a new terminal to load .env
+    ├── 1_check_prereqs.sh
+    ├── 2_bootstrap_storage.sh
+    ├── 3_submit_finetune.sh
+    ├── 4_watch_finetune.sh
+    ├── 5_create_endpoint.sh
+    ├── 6_test_endpoint.sh
+    ├── 7_deploy_openclaw.sh
+    ├── 8_run_triage.sh
+    ├── cleanup.sh             # delete all workshop resources
+    ├── run_all.sh             # internal: chain steps 1..8 (used for testing the pipeline)
+    └── triage_runner.py       # called by 8_run_triage.sh
 ```
 
-### 4) Submit fine-tuning job
+## Useful links
 
-Start the GPU Axolotl job that trains LoRA weights from your FAQ dataset.
-
-```bash
-./scripts/20_submit_finetune_job.sh
-```
-
-Copy `job_id=...` from output.
-
-### 5) Watch training until completion
-
-Track job state until completion and identify the generated `run-...` output folder.
-
-```bash
-./scripts/21_watch_finetune_job.sh <job_id>
-```
-
-When completed, set `RUN_ID=run-...` in `.env`.
-
-### 6) Create endpoint
-
-Deploy a vLLM endpoint that serves base Qwen + your LoRA adapter.
-
-```bash
-./scripts/30_create_endpoint.sh
-```
-
-Copy:
-- `endpoint_id`
-- `public_endpoint`
-- `auth_token`
-
-### 7) Wait for endpoint and test response
-
-Wait for endpoint readiness and run a direct inference smoke test.
-
-```bash
-./scripts/31_wait_and_test_endpoint.sh <endpoint_id>
-```
-
-### 8) Create CPU VM for OpenClaw
-
-Provision a CPU VM that will run OpenClaw orchestration.
-
-```bash
-./scripts/40_create_cpu_vm.sh
-```
-
-Copy `public_ip`.
-
-### 9) Install OpenClaw on VM
-
-Install OpenClaw remotely and start its background daemon service.
-
-```bash
-./scripts/41_install_openclaw_remote.sh <vm_public_ip>
-```
-
-### 10) Configure OpenClaw + run triage
-
-Point OpenClaw to your Nebius endpoint, then process tickets and escalate failures to Telegram.
-
-```bash
-./scripts/42_configure_openclaw_remote.sh <vm_public_ip> <endpoint_hostport> <endpoint_token>
-./scripts/50_run_triage_remote.sh <vm_public_ip>
-```
-
-Expected outputs on VM (`~/nebius-openclaw-workshop`):
-
-- `triage_results_telegram.json`
-- `triage_results_telegram.csv`
+- [Nebius Serverless AI docs](https://docs.nebius.com/serverless)
+- [Managing jobs and endpoints](https://docs.nebius.com/serverless/jobs/manage)
+- [Fine-tuning with Axolotl tutorial](https://docs.nebius.com/serverless/tutorials/fine-tuning)
+- [vLLM endpoint tutorial](https://docs.nebius.com/serverless/tutorials/deploy-model)
+- [Nebius CLI AI reference](https://docs.nebius.com/cli/reference/ai/index)
+- [Serverless Cookbook](https://github.com/mnrozhkov/serverless-cookbook)
