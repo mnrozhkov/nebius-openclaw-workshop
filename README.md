@@ -5,7 +5,7 @@ Build a complete support-triage pipeline on Nebius Serverless AI:
 1. Fine-tune `Qwen2.5-0.5B` on a small FAQ dataset using Axolotl on a GPU job.
 2. Serve the LoRA-adapted model with vLLM as a public GPU endpoint.
 3. Deploy [OpenClaw](https://github.com/openclaw/openclaw) as a serverless CPU endpoint that routes through the model.
-4. Triage tickets from `support_tickets.csv` and escalate failures to Telegram.
+4. Triage tickets from `support_tickets.csv` and escalate failures to Telegram (plus a summary message). This happens in the local `triage_runner.py` script, not inside OpenClaw.
 
 ## Architecture
 
@@ -25,7 +25,7 @@ flowchart LR
   S3 -->|"mount"| LLM
   OC -->|"routes to"| LLM
   User -->|"triage script"| OC
-  OC -->|"escalates"| TG
+  User -->|"escalates"| TG
 ```
 
 ## Two ways to run this
@@ -67,7 +67,7 @@ bash scripts/7_deploy_openclaw.sh --force   # delete the existing OpenClaw gatew
 - A Nebius project with quota for one L40S GPU.
 - The [Nebius CLI](https://docs.nebius.com/cli) (`nebius auth login`, `nebius profile create`).
 - AWS CLI v2 (`scripts/1_check_prereqs.sh` will auto-install `aws`/`jq`/`curl` if missing).
-- A Telegram bot + chat id for escalations (see Step 2 of the playbook).
+- A Telegram bot + chat id for escalations (existing bots are fine; see Step 2 of the playbook).
 
 ## New terminal? Load `.env` first
 

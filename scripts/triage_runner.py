@@ -121,7 +121,17 @@ def main() -> int:
 
     results: list[dict[str, object]] = []
     with tickets_file.open() as f:
-        for row in csv.DictReader(f):
+        rows = list(csv.DictReader(f))
+
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        total = len(rows)
+        send_telegram(
+            "Hey, this is your bot. I just received "
+            f"{total} new support ticket request(s). "
+            "I’ll process them now and escalate here if anything needs your attention."
+        )
+
+    for row in rows:
             answer = ask(row["question"])
             action = "escalated" if should_escalate(answer) else "answered"
             sent = False

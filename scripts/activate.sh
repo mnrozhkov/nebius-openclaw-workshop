@@ -6,7 +6,15 @@
 # themselves and do not need this.
 
 # Resolve repo root from the location of this file.
-__WORKSHOP_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# - bash: BASH_SOURCE[0]
+# - zsh:  ${(%):-%N} (path of sourced file)
+# - fallback: $0
+__WORKSHOP_SOURCE="${BASH_SOURCE[0]:-}"
+if [[ -z "${__WORKSHOP_SOURCE}" && -n "${ZSH_VERSION:-}" ]]; then
+  __WORKSHOP_SOURCE="${(%):-%N}"
+fi
+__WORKSHOP_SOURCE="${__WORKSHOP_SOURCE:-$0}"
+__WORKSHOP_ROOT="$(cd "$(dirname "${__WORKSHOP_SOURCE}")/.." && pwd)"
 __WORKSHOP_ENV="${WORKSHOP_ENV_FILE:-${__WORKSHOP_ROOT}/.env}"
 
 if [[ ! -f "${__WORKSHOP_ENV}" ]]; then

@@ -26,7 +26,7 @@ flowchart LR
   S3 -->|"mount"| LLM
   OC -->|"routes to"| LLM
   User -->|"triage script"| OC
-  OC -->|"escalates"| TG
+  User -->|"escalates"| TG
 ```
 
 ## Concept glossary
@@ -127,7 +127,7 @@ The "FILLED BY SCRIPTS" section is empty for now — later steps populate it. Th
 
 ### Telegram setup
 
-1. Create a bot with `@BotFather` on Telegram → `/newbot` → copy the token (`123456789:AA...`).
+1. Create a bot with `@BotFather` on Telegram → `/newbot` → copy the token (`123456789:AA...`). If you already have a bot from a previous run, reuse its token.
 2. Open your bot chat and press **Start**, then send any message (e.g. `hello`).
 3. Get your chat id:
 
@@ -263,12 +263,22 @@ Key flags:
 
 ### Copy from output
 
+The `nebius ai job create` output prints a job ID (e.g. `aijob-...`). Copy it:
+
 ```bash
 JOB_ID=<job_id from output>
 echo "JOB_ID=${JOB_ID}"
 ```
 
 Optionally save `JOB_ID=...` into `.env`.
+
+If you lost the job ID, list jobs and pick the right one:
+
+```bash
+nebius ai job list
+```
+
+Note: add `--parent-id "${PROJECT_ID}"` if you want to list jobs from a specific project.
 
 ### To customize
 
@@ -301,7 +311,7 @@ nebius ai job logs "${JOB_ID}" --follow
 Or poll:
 
 ```bash
-nebius ai job get "${JOB_ID}" --format json | jq -r '.status.state'
+nebius ai job get "${JOB_ID}"
 ```
 
 When state is `COMPLETED`, list the outputs (`S3_ENDPOINT` comes from `.env`; if you skipped step 3 set it to `https://storage.${NEBIUS_REGION}.nebius.cloud`):
@@ -376,15 +386,14 @@ Key flags:
 Wait until `RUNNING` and capture the public URL:
 
 ```bash
-ENDPOINT_ID="$(nebius ai endpoint get-by-name --name "workshop-qwen-endpoint-v2" --parent-id "${PROJECT_ID}" --format jsonpath='{.metadata.id}')"
-for _ in {1..60}; do
-  JSON="$(nebius ai endpoint get "${ENDPOINT_ID}" --format json)"
-  STATE="$(echo "${JSON}" | jq -r '.status.state')"
-  ENDPOINT_PUBLIC_ENDPOINT="$(echo "${JSON}" | jq -r '.status.public_endpoints[0] // empty')"
-  echo "state=${STATE} endpoint=${ENDPOINT_PUBLIC_ENDPOINT}"
-  [[ "${STATE}" == "RUNNING" && -n "${ENDPOINT_PUBLIC_ENDPOINT}" ]] && break
-  sleep 10
-done
+ENDPOINT_ID="<endpoint_id from create output>"
+# If you lost the ID, list endpoints and pick the right one:
+#   nebius ai endpoint list
+# Note: add --parent-id "${PROJECT_ID}" to scope to a specific project.
+nebius ai endpoint get "${ENDPOINT_ID}"
+# Look for:
+#   State:    RUNNING
+#   Public:   <host:port>
 ```
 
 Smoke test:
@@ -499,20 +508,18 @@ Key flags:
 - `--image "${OPENCLAW_IMAGE}"` — defaults to `alpine/openclaw:2026.4.26` (pinned for reproducibility); change in `.env` to use a different version.
 - `--platform "${OPENCLAW_PLATFORM}"` / `--preset "${OPENCLAW_PRESET}"` — defaults to `cpu-d3` / `8vcpu-32gb`. CPU only, no GPU needed for the gateway itself.
 - No `--auth token` here. OpenClaw enforces auth itself via `auth.mode: token` in the config.
-- No `--preemptible` here either. Nebius rejects `--preemptible` on CPU platforms like `cpu-d3` (`Preemptible is invalid`); only the GPU steps above use it.
 
 Wait until RUNNING:
 
 ```bash
-OPENCLAW_ENDPOINT_ID="$(nebius ai endpoint get-by-name --name "${OPENCLAW_ENDPOINT_NAME}" --parent-id "${PROJECT_ID}" --format jsonpath='{.metadata.id}')"
-for _ in {1..60}; do
-  JSON="$(nebius ai endpoint get "${OPENCLAW_ENDPOINT_ID}" --format json)"
-  STATE="$(echo "${JSON}" | jq -r '.status.state')"
-  OPENCLAW_PUBLIC_ENDPOINT="$(echo "${JSON}" | jq -r '.status.public_endpoints[0] // empty')"
-  echo "state=${STATE} endpoint=${OPENCLAW_PUBLIC_ENDPOINT}"
-  [[ "${STATE}" == "RUNNING" && -n "${OPENCLAW_PUBLIC_ENDPOINT}" ]] && break
-  sleep 10
-done
+OPENCLAW_ENDPOINT_ID="<endpoint_id from create output>"
+# If you lost the ID, list endpoints and pick the right one:
+#   nebius ai endpoint list
+# Note: add --parent-id "${PROJECT_ID}" to scope to a specific project.
+nebius ai endpoint get "${OPENCLAW_ENDPOINT_ID}"
+# Look for:
+#   State:    RUNNING
+#   Public:   <host:port>
 ```
 
 Smoke test (note `model: openclaw` — it routes to the default agent, which uses `nebius/qwen-support`):
@@ -527,25 +534,36 @@ curl -sS "http://${OPENCLAW_PUBLIC_ENDPOINT}/v1/chat/completions" \
 
 ### Verify routing (optional)
 
-Tail the LLM endpoint logs in one terminal and send a uniquely-tagged request through OpenClaw in another. You should see new request activity on the LLM side:
+Use this when you want proof that **OpenClaw is really calling your GPU LLM endpoint**.
+Send the same prompt directly to vLLM and then via OpenClaw; you should see
+both requests hit the LLM endpoint (and similar answers come back).
 
-Terminal A:
+Terminal A (optional log tail):
 
 ```bash
 source scripts/activate.sh
 nebius ai endpoint logs --follow "${ENDPOINT_ID}"
 ```
 
-Terminal B:
+Terminal B (direct vLLM + OpenClaw):
 
 ```bash
 source scripts/activate.sh
-TRACE_ID="OC_ROUTE_$(date +%s)"
+
+# Direct to vLLM
+curl -sS "http://${ENDPOINT_PUBLIC_ENDPOINT}/v1/chat/completions" \
+  -H "Content-Type: application/json" \
+  -H "Authorization: Bearer ${AUTH_TOKEN}" \
+  -d "{\"model\":\"qwen-support\",\"messages\":[{\"role\":\"user\",\"content\":\"How do I rotate API keys?\"}]}" | jq .
+
+# Through OpenClaw
 curl -sS "http://${OPENCLAW_PUBLIC_ENDPOINT}/v1/chat/completions" \
   -H "Authorization: Bearer ${OPENCLAW_GATEWAY_TOKEN}" \
   -H "Content-Type: application/json" \
-  -d "{\"model\":\"openclaw\",\"messages\":[{\"role\":\"user\",\"content\":\"Reply exactly: ${TRACE_ID}\"}]}" | jq .
+  -d '{"model":"openclaw","messages":[{"role":"user","content":"How do I rotate API keys?"}]}' | jq .
 ```
+
+If routing works, you’ll see a new request in Terminal A’s logs for each call.
 
 ### Copy from output
 
@@ -575,7 +593,7 @@ Generates the token, builds + base64-encodes the JSON config, creates the CPU en
 
 ## Step 8 — Triage tickets and escalate to Telegram
 
-**What is this?** [`scripts/triage_runner.py`](scripts/triage_runner.py) reads `support_tickets.csv`, asks OpenClaw via HTTP for each ticket, and sends a Telegram message whenever the answer looks bad (empty, error keywords, or the model gets stuck looping).
+**What is this?** [`scripts/triage_runner.py`](scripts/triage_runner.py) reads `support_tickets.csv`, asks OpenClaw via HTTP for each ticket, and sends a Telegram message whenever the answer looks bad (empty, error keywords, or the model gets stuck looping). It also sends a final summary message (`answered=N, escalated=M`) if Telegram credentials are set — it is normal to see *only* the summary when `escalated=0`.
 
 ### Commands
 
