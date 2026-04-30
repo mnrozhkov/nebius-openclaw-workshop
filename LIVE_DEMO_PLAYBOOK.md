@@ -491,8 +491,7 @@ nebius ai endpoint create \
   --public \
   --container-port "${OPENCLAW_PORT}" \
   --subnet-id "${SUBNET_ID}" \
-  --env "OPENCLAW_GATEWAY_TOKEN=${OPENCLAW_GATEWAY_TOKEN}" \
-  --preemptible
+  --env "OPENCLAW_GATEWAY_TOKEN=${OPENCLAW_GATEWAY_TOKEN}"
 ```
 
 Key flags:
@@ -500,7 +499,7 @@ Key flags:
 - `--image "${OPENCLAW_IMAGE}"` — defaults to `alpine/openclaw:2026.4.26` (pinned for reproducibility); change in `.env` to use a different version.
 - `--platform "${OPENCLAW_PLATFORM}"` / `--preset "${OPENCLAW_PRESET}"` — defaults to `cpu-d3` / `8vcpu-32gb`. CPU only, no GPU needed for the gateway itself.
 - No `--auth token` here. OpenClaw enforces auth itself via `auth.mode: token` in the config.
-- `--preemptible` — runs on cheaper preemptible capacity; Nebius can evict the gateway at any time. Drop the flag for production deployments where you need uptime guarantees.
+- No `--preemptible` here either. Nebius rejects `--preemptible` on CPU platforms like `cpu-d3` (`Preemptible is invalid`); only the GPU steps above use it.
 
 Wait until RUNNING:
 

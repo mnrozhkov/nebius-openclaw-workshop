@@ -164,13 +164,18 @@ if ! nebius_capture_json JSON \
     --container-port "$OPENCLAW_PORT" \
     --subnet-id "$SUBNET_ID" \
     --env "OPENCLAW_GATEWAY_TOKEN=${OPENCLAW_GATEWAY_TOKEN}" \
-    --preemptible \
     --format json; then
   echo "" >&2
   echo "  The OpenClaw endpoint may have been created server-side anyway." >&2
   echo "  Re-run this script — it will look up the endpoint by name and reuse it:" >&2
   echo "    bash scripts/7_deploy_openclaw.sh" >&2
   exit 1
+fi
+
+if [[ "${PRINT_CREATE_JSON:-}" == "1" ]]; then
+  echo ""
+  echo "── OpenClaw create response (json) ────────────────────"
+  echo "$JSON" | jq .
 fi
 
 OPENCLAW_ENDPOINT_ID="$(echo "$JSON" | json_get '.metadata.id')"

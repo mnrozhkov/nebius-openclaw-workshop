@@ -122,6 +122,33 @@ nebius_capture_json() {
       head -c 1024 "$stderr_f" >&2
       echo "" >&2
     fi
+
+    # Fallback: some CLI versions ignore --format json for create and emit a
+    # human-readable summary that still contains the resource ID. Detect ID,
+    # then fetch JSON via `nebius ... get --format json`.
+    local kind="" id_pattern="" id=""
+    if [[ "${1:-}" == "ai" && "${2:-}" == "endpoint" ]]; then
+      kind="ai endpoint"
+      id_pattern='aiendpoint-[a-z0-9]+'
+    elif [[ "${1:-}" == "ai" && "${2:-}" == "job" ]]; then
+      kind="ai job"
+      id_pattern='aijob-[a-z0-9]+'
+    fi
+
+    if [[ -n "$kind" && -n "$id_pattern" ]]; then
+      id="$(grep -Eo "$id_pattern" "$stdout_f" | head -n 1 || true)"
+      if [[ -n "$id" ]]; then
+        local fetched
+        fetched="$(nebius ${kind} get "$id" --format json 2>/dev/null || true)"
+        if [[ -n "$fetched" ]] && printf '%s' "$fetched" | jq -e . >/dev/null 2>&1; then
+          printf -v "$out_var" '%s' "$fetched"
+          rm -f "$stdout_f" "$stderr_f"
+          echo "    ✓ Parsed via fallback: used ${kind} get $id" >&2
+          return 0
+        fi
+      fi
+    fi
+
     rm -f "$stdout_f" "$stderr_f"
     return 2
   fi
